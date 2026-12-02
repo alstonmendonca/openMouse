@@ -38,5 +38,5 @@ cl /nologo /std:c++17 /EHsc /W4 /permissive- /O2 /MT /utf-8 ^
    /Fo:build\ /Fe:%OUT% ^
    src\main.cpp src\devices.cpp src\overlay.cpp src\config.cpp ^
    /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup ^
-   user32.lib gdi32.lib shell32.lib ole32.lib uuid.lib advapi32.lib
+   user32.lib gdi32.lib shell32.lib ole32.lib uuid.lib advapi32.lib xinput.lib
 exit /b %errorlevel%

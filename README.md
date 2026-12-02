@@ -161,6 +161,18 @@ Set `capture_keyboards=1` in the configuration file and restart. This never supp
 injects keystrokes, so it cannot break typing; see
 [What it cannot do](#what-it-cannot-do) for what it does and does not achieve.
 
+**5. Optional: a controller as the second pointer**
+
+```
+openmouse.exe --switch
+```
+
+This needs exactly two monitors, with the notebook set as the primary. Every physical
+mouse stays on seat 0. The first connected XInput controller drives seat 1: the left
+stick moves the pointer, A is left click, B is right click, and the right stick scrolls.
+Both pointers can cross from one monitor to the other where the screens touch. Without
+`--switch`, openMouse behaves as before.
+
 ## Configuration
 
 `%APPDATA%\openMouse\openmouse.ini`
@@ -211,9 +223,11 @@ assignment.
 | `--monitor` | Log system-wide button events with provenance |
 | `--restore-cursor` | Restore a system cursor left hidden |
 | `--help` | Usage summary |
+| `--switch` | Drive seat 1 with an XInput controller on a second monitor |
 
 Run flags: `--verbose` enables per-event tracing to the log, `--seconds=N` exits after N
-seconds, `--cage` forces the legacy cursor-clipping strategy.
+seconds, `--cage` forces the legacy cursor-clipping strategy, `--switch` adds a
+controller pointer (see below).
 
 Logs are written to `%APPDATA%\openMouse\openmouse.log` and rotate at 4 MB.
 
@@ -353,7 +367,7 @@ With MinGW, including cross-compiling from Linux:
 ```
 x86_64-w64-mingw32-g++ -std=c++17 -municode -mwindows -O2 -Wall -static \
     src/main.cpp src/devices.cpp src/overlay.cpp src/config.cpp \
-    -o openmouse.exe -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32 \
+    -o openmouse.exe -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32 -lxinput \
     -static-libgcc -static-libstdc++
 ```
 

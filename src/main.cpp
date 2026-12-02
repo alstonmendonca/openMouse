@@ -28,6 +28,11 @@
 #include <set>
 #include <thread>
 #include <cstdio>
+#include <Xinput.h>
+#include <algorithm>
+#include <cmath>
+#pragma comment(lib, "Xinput.lib")
+// OM_SWITCH_XINPUT
 
 namespace om {
 namespace {
@@ -75,6 +80,11 @@ uint64_t g_dropInjected = 0, g_dropNullDev = 0;
 // write on the input thread. Invaluable while diagnosing, pure latency and
 // unbounded log growth in normal use.
 bool g_verbose = false;
+
+// --switch: an XInput controller drives seat 1, every physical mouse stays on
+// seat 0, and both pointers may cross between the two monitors. Off by
+// default so a normal two-mouse session is unchanged.
+bool g_switch = false;
 
 // Scancodes currently held down, per seat, for the panic combo and to keep one
 // seat's modifiers out of the other seat's typing. Tracked manually because
@@ -373,12 +383,65 @@ void SetActiveSeat(int seat) {
     if (g_cursorHidden) UpdateShellCursorFallback(seat);
 }
 
+// Seats start on different monitors. Either pointer may cross to the other
+// screen; movement stops only where there is no monitor at all.
+struct SwitchMonitors { RECT primary{}, secondary{}; int others=0; bool hasPrimary=false; };
+BOOL CALLBACK SwitchMonitorCallback(HMONITOR m, HDC, LPRECT, LPARAM data) {
+    auto& out = *reinterpret_cast<SwitchMonitors*>(data);
+    MONITORINFO mi{}; mi.cbSize=sizeof(mi);
+    if (GetMonitorInfoW(m, &mi)) {
+        if (mi.dwFlags & MONITORINFOF_PRIMARY) { out.primary=mi.rcMonitor; out.hasPrimary=true; }
+        else { out.secondary=mi.rcMonitor; ++out.others; }
+    }
+    return TRUE;
+}
+SwitchMonitors g_switchMonitors;
+bool OnAnyMonitor(POINT p) {
+    if (!g_switchMonitors.hasPrimary) return true;
+    auto inside = [](const RECT& r, POINT q) {
+        return q.x >= r.left && q.x < r.right && q.y >= r.top && q.y < r.bottom;
+    };
+    if (inside(g_switchMonitors.primary, p)) return true;
+    return g_switchMonitors.others == 1 && inside(g_switchMonitors.secondary, p);
+}
+void KeepOnMonitors(POINT& p, POINT from) {
+    if (!g_switchMonitors.hasPrimary || OnAnyMonitor(p)) return;
+    const int dx = (int)p.x - (int)from.x;
+    const int dy = (int)p.y - (int)from.y;
+    const int steps = std::max(std::abs(dx), std::abs(dy));
+    if (steps <= 0 || !OnAnyMonitor(from)) {
+        const RECT* rects[2] = { &g_switchMonitors.primary, &g_switchMonitors.secondary };
+        const int n = g_switchMonitors.others == 1 ? 2 : 1;
+        int best = INT_MAX;
+        POINT bestPt = from;
+        for (int i = 0; i < n; ++i) {
+            const RECT& r = *rects[i];
+            POINT c{ std::clamp(p.x, r.left, r.right - 1), std::clamp(p.y, r.top, r.bottom - 1) };
+            const int dist = std::abs((int)c.x - (int)p.x) + std::abs((int)c.y - (int)p.y);
+            if (dist < best) { best = dist; bestPt = c; }
+        }
+        p = bestPt;
+        return;
+    }
+    // Walk the move. Continue while the path stays on a monitor, so the
+    // pointer crosses where the two screens touch and stops at a real edge.
+    POINT last = from;
+    for (int i = 1; i <= steps; ++i) {
+        POINT q{ from.x + (LONG)((int64_t)dx * i / steps),
+                 from.y + (LONG)((int64_t)dy * i / steps) };
+        if (!OnAnyMonitor(q)) break;
+        last = q;
+    }
+    p = last;
+}
 void MovePointer(int seat, int dx, int dy) {
     Seat& s = g_seats[seat];
+    const POINT from = s.pos;
     const double k = (seat < (int)g_cfg.sensitivity.size()) ? g_cfg.sensitivity[seat] : 1.0;
     s.pos.x += (LONG)(dx * k);
     s.pos.y += (LONG)(dy * k);
     ClampToVirtualScreen(s.pos);
+    KeepOnMonitors(s.pos, from);
 
     // The owning seat still drives the real cursor — that is what keeps hover
     // states and click targeting following it — but when the cursor is hidden
@@ -575,6 +638,66 @@ void HandleButton(int seat, USHORT flags, USHORT data) {
 
 // ---------------------------------------------------------------- raw input
 
+// Gamepad input goes through the existing seat engine, never through an
+// external mouse mapper. Timer and Raw Input share the engine thread.
+DWORD g_padIndex = XUSER_MAX_COUNT;
+WORD g_padButtons = 0;
+bool g_padArmed = false;
+double g_padX=0, g_padY=0;
+ULONGLONG g_lastPadTick=0, g_lastScroll=0;
+void ReleaseSwitchPad() {
+    if (g_cfg.seatCount<2) return;
+    if (g_seats[1].lDown) HandleButton(1, RI_MOUSE_LEFT_BUTTON_UP, 0);
+    if (g_seats[1].rDown) HandleButton(1, RI_MOUSE_RIGHT_BUTTON_UP, 0);
+    g_padButtons=0; g_padArmed=false; g_padX=g_padY=0;
+    g_lastPadTick=0;
+}
+double SwitchAxis(SHORT value, int deadzone) {
+    const double v=std::abs(static_cast<int>(value));
+    if (v<=deadzone) return 0;
+    const double n=(v-deadzone)/(32768.0-deadzone);
+    return std::copysign(n*n, static_cast<double>(value));
+}
+void PollSwitchPad() {
+    if (!g_switch || !g_captureActive || !g_running.load() || g_cfg.seatCount<2) return;
+    XINPUT_STATE state{};
+    if (g_padIndex<XUSER_MAX_COUNT && XInputGetState(g_padIndex,&state)!=ERROR_SUCCESS) {
+        ReleaseSwitchPad(); g_padIndex=XUSER_MAX_COUNT;
+        LogLine(L"[switch] controller disconnected");
+    }
+    if (g_padIndex==XUSER_MAX_COUNT) {
+        for (DWORD i=0;i<XUSER_MAX_COUNT;++i) {
+            if (XInputGetState(i,&state)==ERROR_SUCCESS) {
+                g_padIndex=i; LogLine(L"[switch] XInput slot %lu -> seat 1",i); break;
+            }
+        }
+        if (g_padIndex==XUSER_MAX_COUNT) return;
+    }
+    const auto& pad=state.Gamepad;
+    const WORD buttons=pad.wButtons;
+    const ULONGLONG now=GetTickCount64();
+    const double dt=g_lastPadTick ? std::min(0.05, (now-g_lastPadTick)/1000.0) : 0.016;
+    g_lastPadTick=now;
+    // Require neutral buttons after reconnect; prevent an accidental click.
+    if (!g_padArmed) {
+        if (!(buttons & (XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_B))) g_padArmed=true;
+        else return;
+    }
+    g_padX += SwitchAxis(pad.sThumbLX,XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)*1100.0*dt;
+    g_padY -= SwitchAxis(pad.sThumbLY,XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)*1100.0*dt;
+    const int dx=static_cast<int>(g_padX), dy=static_cast<int>(g_padY);
+    g_padX-=dx; g_padY-=dy;
+    if (dx||dy) MovePointer(1,dx,dy);
+    const WORD changed=buttons^g_padButtons;
+    if (changed & XINPUT_GAMEPAD_A) HandleButton(1,buttons & XINPUT_GAMEPAD_A ? RI_MOUSE_LEFT_BUTTON_DOWN : RI_MOUSE_LEFT_BUTTON_UP,0);
+    if (changed & XINPUT_GAMEPAD_B) HandleButton(1,buttons & XINPUT_GAMEPAD_B ? RI_MOUSE_RIGHT_BUTTON_DOWN : RI_MOUSE_RIGHT_BUTTON_UP,0);
+    g_padButtons=buttons;
+    const double scroll=SwitchAxis(pad.sThumbRY,XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+    if (scroll!=0 && now-g_lastScroll>=static_cast<ULONGLONG>(220-150*std::abs(scroll))) {
+        HandleButton(1,RI_MOUSE_WHEEL,static_cast<USHORT>(scroll>0 ? WHEEL_DELTA : -WHEEL_DELTA));
+        g_lastScroll=now;
+    }
+}
 void OnRawMouse(HANDLE dev, const RAWMOUSE& m) {
     // Our own injected input returns through this very path, with a NULL
     // device handle and our signature in ulExtraInformation. Verified by
@@ -585,12 +708,13 @@ void OnRawMouse(HANDLE dev, const RAWMOUSE& m) {
     // processes, which is correct: those already reach the OS on their own.
     if (dev == nullptr)                       { ++g_dropNullDev;  return; }
     if (m.ulExtraInformation == kInjectTag)   { ++g_dropInjected; return; }
-    if (g_deadMice.count(dev))                { return; }   // ghost interface
+    if (g_deadMice.count(dev))                { return; }   // preserve upstream ghost filtering
 
     auto it = g_mouseSeat.find(dev);
     // Unbound devices drive seat 0 rather than being dropped, so plugging in a
     // new mouse never leaves the user with dead hardware.
-    const int seat = (it != g_mouseSeat.end()) ? it->second : 0;
+    // Switch mode parks every physical mouse on seat 0. The gamepad owns seat 1.
+    const int seat = g_switch ? 0 : ((it != g_mouseSeat.end()) ? it->second : 0);
     if (seat < 0 || seat >= g_cfg.seatCount) return;
 
     g_perDevice[dev]++;
@@ -602,8 +726,11 @@ void OnRawMouse(HANDLE dev, const RAWMOUSE& m) {
         POINT p;
         p.x = v.left + (LONG)(((int64_t)m.lLastX * (v.right  - v.left)) / 65535);
         p.y = v.top  + (LONG)(((int64_t)m.lLastY * (v.bottom - v.top))  / 65535);
+        const POINT from = g_seats[seat].pos;
         g_seats[seat].pos = p;
         ClampToVirtualScreen(g_seats[seat].pos);
+        KeepOnMonitors(g_seats[seat].pos, from);
+        p = g_seats[seat].pos;
         if (seat == g_activeSeat) {
             PinCursor(g_seats[seat].pos);
             UpdateShellCursorFallback(seat);
@@ -998,6 +1125,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        if (wp == 4) { PollSwitchPad(); return 0; }
         if (wp == 3) {                      // coalesced device-change rescan
             KillTimer(hwnd, 3);
             ApplyBindings();
@@ -1078,6 +1206,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CLOSE:
+        KillTimer(hwnd, 4);
+        ReleaseSwitchPad();
         UnregisterCapture();
         RestoreSystemCursor();
         PostQuitMessage(0);
@@ -1931,6 +2061,16 @@ int RunMain(HINSTANCE inst) {
     ClipCursor(nullptr);
 
     g_cfg.Load(Config::DefaultPath());
+    if (g_switch) {
+        g_cfg.seatCount = 2;
+        g_cfg.captureKeyboards = false;
+        EnumDisplayMonitors(nullptr, nullptr, SwitchMonitorCallback, reinterpret_cast<LPARAM>(&g_switchMonitors));
+        if (!g_switchMonitors.hasPrimary || g_switchMonitors.others != 1) {
+            MessageBoxW(nullptr, L"Use exactly two extended monitors. Set the notebook as primary.",
+                        L"openMouse Switch", MB_OK | MB_ICONWARNING);
+            return 1;
+        }
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
@@ -1956,6 +2096,11 @@ int RunMain(HINSTANCE inst) {
         g_seats[i].index = i;
         g_seats[i].pos   = { start.x + i * 40, start.y + i * 24 };
         ClampToVirtualScreen(g_seats[i].pos);
+        if (g_switch) {
+            const RECT& monitor = i == 1 ? g_switchMonitors.secondary : g_switchMonitors.primary;
+            g_seats[i].pos = { monitor.left + (monitor.right - monitor.left) / 2,
+                               monitor.top + (monitor.bottom - monitor.top) / 2 };
+        }
         const COLORREF c = (i < (int)g_cfg.seatColors.size())
                          ? g_cfg.seatColors[i] : RGB(200, 200, 200);
         // Every seat gets an overlay, including seat 0. Seat 0 starts out
@@ -2006,6 +2151,7 @@ int RunMain(HINSTANCE inst) {
         LogLine(L"  seat %d start pos %ld,%ld", i, g_seats[i].pos.x, g_seats[i].pos.y);
 
     SetTimer(g_hwnd, 1, 250, nullptr);
+    if (g_switch) SetTimer(g_hwnd, 4, 16, nullptr);
 
     if (g_runSeconds > 0) {
         LogLine(L"Auto-exit in %d seconds.", g_runSeconds);
@@ -2070,6 +2216,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             om::g_verbose = true;
         else if (a == L"--cage")
             om::g_eatMoves = false;   // force the old ClipCursor behaviour
+        else if (a == L"--switch")
+            om::g_switch = true;
         else if (a.rfind(L"--seconds=", 0) == 0)
             om::g_runSeconds = _wtoi(a.c_str() + 10);
         else if (a.rfind(L"--janitor=", 0) == 0)
@@ -2120,6 +2268,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         om::LogLine(L"");
         om::LogLine(L"  Run flags:  --verbose        per-event tracing to the log");
         om::LogLine(L"              --seconds=N     auto-exit after N seconds");
+        om::LogLine(L"              --switch        gamepad drives seat 1; both pointers can cross monitors");
         om::LogLine(L"");
         om::LogLine(L"  Panic key while running: Ctrl+Alt+Shift+Q");
         om::LogLine(L"  Tray icon: right-click to stop, re-identify, or open the log folder");
