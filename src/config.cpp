@@ -1,5 +1,6 @@
 // openMouse — configuration
-// SPDX-License-Identifier: MIT
+// Copyright 2026 Alston Mendonca
+// SPDX-License-Identifier: Apache-2.0
 //
 // A hand-rolled INI reader rather than GetPrivateProfileString, because device
 // interface paths are long and contain '#', '&' and '{}' — characters the Win32

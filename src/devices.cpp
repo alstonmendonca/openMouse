@@ -1,5 +1,6 @@
 // openMouse — raw input device enumeration
-// SPDX-License-Identifier: MIT
+// Copyright 2026 Alston Mendonca
+// SPDX-License-Identifier: Apache-2.0
 #include "openmouse.h"
 #include <algorithm>
 

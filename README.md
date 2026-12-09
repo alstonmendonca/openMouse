@@ -4,7 +4,7 @@ Multi-pointer input for Windows. Every connected mouse gets its own on-screen po
 one shared desktop, so two people can work at one PC at the same time — one per monitor,
 each with their own mouse.
 
-MIT licensed. No kernel driver, no second Windows session, no paid tier.
+Free and open source (Apache 2.0). No kernel driver, no second Windows session, no paid tier.
 
 Named after Linux's Multi-Pointer X, which has offered this natively since 2008. Windows
 never got an equivalent.
@@ -363,4 +363,13 @@ characters inside wide string literals as well as narrow ones.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+Copyright 2026 Alston Mendonca. Licensed under the Apache License 2.0; see
+[LICENSE](LICENSE).
+
+You are welcome to download, use, change and share openMouse. Any copy or project built on
+it must keep the [NOTICE](NOTICE) file and its credit to the original author, and must say
+which files were changed. The openMouse name may not be used to present a fork as the
+original or as endorsed by its author.
+
+Versions released before this change remain available under the MIT licence they were
+published with.

@@ -1,5 +1,6 @@
 // openMouse — per-seat pointer rendering
-// SPDX-License-Identifier: MIT
+// Copyright 2026 Alston Mendonca
+// SPDX-License-Identifier: Apache-2.0
 //
 // Windows has exactly one hardware cursor. Every seat that does not currently
 // own it gets its pointer drawn here instead: a layered, click-through,

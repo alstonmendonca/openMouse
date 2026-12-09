@@ -1,5 +1,6 @@
 // openMouse — multi-pointer input for Windows
-// SPDX-License-Identifier: MIT
+// Copyright 2026 Alston Mendonca
+// SPDX-License-Identifier: Apache-2.0
 //
 // Gives each physical mouse its own pointer on one shared Windows desktop, and
 // optionally binds a keyboard to each pointer so that keystrokes are steered to
